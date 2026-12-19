@@ -55,6 +55,19 @@ pub struct Preprocessed {
 /// (the page shrunk to [`JUDGE_SIDE`]) and turned.
 pub type OrientationJudge<'a> = &'a dyn Fn(&OcrImage) -> Option<usize>;
 
+/// An engine's own reading of which way up a page is: the clockwise quarter turns that set it
+/// upright and the engine's confidence ([`crate::Recognizer::orientation`]).
+pub type OrientationOracle<'a> = &'a dyn Fn(&OcrImage) -> Option<(u32, f32)>;
+
+/// The confidence from which an engine's orientation reading settles the turn. Tesseract's
+/// scale: printed pages scanned sideways or upside down read 9 to 15, handwriting and pages with
+/// little text below 1.5, where the reading is often wrong.
+pub const ORIENTATION_SURE: f32 = 5.0;
+/// The longest side (pixels) of the image an [`OrientationOracle`] is shown: a page at about
+/// 200 dpi, where Tesseract is as sure as on the full page in two thirds of the time (shrunk
+/// to [`JUDGE_SIDE`] it was unsure of a sideways form it is sure of here).
+pub const ORACLE_SIDE: u32 = 2400;
+
 /// Preprocess `image` (rendered at `source_dpi`) per `options`, in the fixed order. The image
 /// is consumed: the common path (every step off, or a no-op) hands the raster back without
 /// copying it, and a step that rewrites pixels replaces it. Orientation is judged by the ink's
@@ -72,6 +85,20 @@ pub fn preprocess_with_judge(
     options: &PreprocessOptions,
     judge: Option<OrientationJudge<'_>>,
 ) -> Result<Preprocessed, OcrError> {
+    preprocess_with_judges(image, source_dpi, options, judge, None)
+}
+
+/// [`preprocess_with_judge`], with an engine's own orientation reading (`oracle`) asked first: a
+/// reading it is sure of ([`ORIENTATION_SURE`]) settles the turn, as it stands included. Word
+/// counts can't: Tesseract reads a sideways text line nearly as well as an upright one, so a
+/// form scanned sideways read about as many words every way and was left lying.
+pub fn preprocess_with_judges(
+    image: OcrImage,
+    source_dpi: f32,
+    options: &PreprocessOptions,
+    judge: Option<OrientationJudge<'_>>,
+    oracle: Option<OrientationOracle<'_>>,
+) -> Result<Preprocessed, OcrError> {
     let mut current = image;
     let mut inverse = InverseTransform::identity();
     // (a) DPI normalization: for the steps below, a scan under 300 dpi is enlarged by 300/src so
@@ -88,7 +115,7 @@ pub fn preprocess_with_judge(
     // without ink is left as it is, judge or no judge).
     if options.auto_rotate {
         let (w, h) = (current.width, current.height);
-        let turns = choose_orientation(&current, judge)?;
+        let turns = choose_orientation(&current, judge, oracle)?;
         if turns != 0 {
             current = rotate_quarter_turns(&current, turns);
             inverse = compose(&inverse, &inverse_quarter_turns(turns, w, h));
@@ -266,10 +293,27 @@ const JUDGE_MARGIN: usize = 2;
 /// within [`JUDGE_MARGIN`] of it. The judge sees the page shrunk to [`JUDGE_SIDE`]; a judge
 /// that can't read any turn leaves the profile's answer in place. An image with nothing to
 /// profile (under 32 px on a side, or without ink) is left as it is, judge or no judge.
-fn choose_orientation(image: &OcrImage, judge: Option<OrientationJudge<'_>>) -> Result<QuarterTurns, OcrError> {
+///
+/// An `oracle` is asked first: the turn it is sure of ([`ORIENTATION_SURE`]) stands, upright
+/// included; anything less leaves the choice to the profile and the judge. It sees the page
+/// shrunk to [`ORACLE_SIDE`].
+fn choose_orientation(
+    image: &OcrImage,
+    judge: Option<OrientationJudge<'_>>,
+    oracle: Option<OrientationOracle<'_>>,
+) -> Result<QuarterTurns, OcrError> {
     // Nothing to profile is nothing to turn and nothing for a judge to read: the step is a
     // no-op before any engine is asked.
     let Some(profile) = profile_orientation(image) else { return Ok(0) };
+    if let Some(oracle) = oracle {
+        let longest = image.width.max(image.height);
+        let shown = if longest > ORACLE_SIDE { resize_bilinear(image, f64::from(ORACLE_SIDE) / f64::from(longest))? } else { image.clone() };
+        if let Some((turns, confidence)) = oracle(&shown)
+            && confidence >= ORIENTATION_SURE
+        {
+            return Ok(turns % 4);
+        }
+    }
     let fallback = match profile {
         Profile::Clear(k) => k,
         Profile::Unsure => 0,
@@ -1147,14 +1191,14 @@ mod orientation_tests {
             let turned = rotate_quarter_turns(&text_page(), k);
             let Some(Profile::Clear(answer)) = profile_orientation(&turned) else { panic!("k={k}: the profile should be clear") };
             assert_ne!(answer, 0, "k={k}");
-            assert_eq!(choose_orientation(&turned, None).unwrap(), answer, "k={k}: without a judge the profile's answer stands");
+            assert_eq!(choose_orientation(&turned, None, None).unwrap(), answer, "k={k}: without a judge the profile's answer stands");
             // A judge that reads the page upright (landscape again) confirms the turn.
-            assert_eq!(choose_orientation(&turned, Some(&landscape_reads)).unwrap(), answer, "k={k}: confirmed");
+            assert_eq!(choose_orientation(&turned, Some(&landscape_reads), None).unwrap(), answer, "k={k}: confirmed");
             // One that reads the page better as it stands declines it: a ruled form fooled the profile.
             let as_it_stands = |image: &OcrImage| Some(if (image.width > image.height) == (turned.width > turned.height) { 10 } else { 0 });
-            assert_eq!(choose_orientation(&turned, Some(&as_it_stands)).unwrap(), 0, "k={k}: declined");
+            assert_eq!(choose_orientation(&turned, Some(&as_it_stands), None).unwrap(), 0, "k={k}: declined");
             // One that can't read any turn leaves the profile's answer in place.
-            assert_eq!(choose_orientation(&turned, Some(&|_: &OcrImage| None)).unwrap(), answer, "k={k}: unread");
+            assert_eq!(choose_orientation(&turned, Some(&|_: &OcrImage| None), None).unwrap(), answer, "k={k}: unread");
         }
         // An upright page the profile is clear about is not put to the judge at all.
         let calls = Cell::new(0);
@@ -1162,7 +1206,7 @@ mod orientation_tests {
             calls.set(calls.get() + 1);
             Some(0)
         };
-        assert_eq!(choose_orientation(&text_page(), Some(&counting)).unwrap(), 0);
+        assert_eq!(choose_orientation(&text_page(), Some(&counting), None).unwrap(), 0);
         assert_eq!(calls.get(), 0);
     }
 
@@ -1170,7 +1214,7 @@ mod orientation_tests {
     fn an_unsure_profile_puts_all_four_turns_to_the_judge() {
         let page = grid(400, 400);
         assert_eq!(profile_orientation(&page), Some(Profile::Unsure));
-        assert_eq!(choose_orientation(&page, None).unwrap(), 0, "without a judge an unsure profile is a no-op");
+        assert_eq!(choose_orientation(&page, None, None).unwrap(), 0, "without a judge an unsure profile is a no-op");
         // The judge sees the turns in order; the one that reads best wins.
         let scripted = |scores: [usize; 4]| {
             let next = Cell::new(0usize);
@@ -1181,12 +1225,12 @@ mod orientation_tests {
             }
         };
         let reads_third = scripted([1, 1, 1, 9]);
-        assert_eq!(choose_orientation(&page, Some(&reads_third)).unwrap(), 3);
+        assert_eq!(choose_orientation(&page, Some(&reads_third), None).unwrap(), 3);
         // A word or two over the page as it stands is noise, not a reading; three is one.
         let within_noise = scripted([5, 7, 5, 5]);
-        assert_eq!(choose_orientation(&page, Some(&within_noise)).unwrap(), 0);
+        assert_eq!(choose_orientation(&page, Some(&within_noise), None).unwrap(), 0);
         let clearly_better = scripted([5, 8, 5, 5]);
-        assert_eq!(choose_orientation(&page, Some(&clearly_better)).unwrap(), 1);
+        assert_eq!(choose_orientation(&page, Some(&clearly_better), None).unwrap(), 1);
         // Through preprocessing: the page comes back turned, with the exact way back.
         let p = preprocess_with_judge(page.clone(), 300.0, &PreprocessOptions { auto_rotate: true, ..Default::default() }, Some(&portrait_reads))
             .unwrap();
@@ -1206,9 +1250,9 @@ mod orientation_tests {
         let page = form();
         let Some(Profile::Clear(turn)) = profile_orientation(&page) else { panic!("the form fools the profile") };
         assert!(turn == 1 || turn == 3, "the profile would turn the upright form sideways: {turn}");
-        assert_eq!(choose_orientation(&page, None).unwrap(), turn, "without a judge the profile's turn stands");
+        assert_eq!(choose_orientation(&page, None, None).unwrap(), turn, "without a judge the profile's turn stands");
         // The judge reads the form as it stands (landscape) and nothing turned: the turn is declined.
-        assert_eq!(choose_orientation(&page, Some(&landscape_reads)).unwrap(), 0);
+        assert_eq!(choose_orientation(&page, Some(&landscape_reads), None).unwrap(), 0);
         let p = preprocess_with_judge(page, 300.0, &PreprocessOptions { auto_rotate: true, ..Default::default() }, Some(&landscape_reads)).unwrap();
         assert_eq!((p.image.width, p.image.height), (400, 300));
         assert_eq!(p.inverse_transform, InverseTransform::identity());
@@ -1229,7 +1273,7 @@ mod orientation_tests {
                 calls.set(calls.get() + 1);
                 Some(if calls.get() == 1 { 0 } else { 4 })
             };
-            assert_eq!(choose_orientation(&page, Some(&turns_everything)).unwrap(), 0, "{name}");
+            assert_eq!(choose_orientation(&page, Some(&turns_everything), None).unwrap(), 0, "{name}");
             let (w, h) = (page.width, page.height);
             let p =
                 preprocess_with_judge(page, 300.0, &PreprocessOptions { auto_rotate: true, ..Default::default() }, Some(&turns_everything)).unwrap();
@@ -1240,6 +1284,23 @@ mod orientation_tests {
     }
 
     #[test]
+    fn an_engine_sure_of_the_way_up_settles_it_and_an_unsure_one_does_not() {
+        // A page every turn reads alike, as Tesseract reads a sideways form: word counts can't
+        // place it, the engine's own reading can when it is sure, and only then.
+        let page = text_page();
+        let reads_alike = |_: &OcrImage| Some(40);
+        let sure = |_: &OcrImage| Some((3, ORIENTATION_SURE + 1.0));
+        assert_eq!(choose_orientation(&page, Some(&reads_alike), Some(&sure)).unwrap(), 3);
+        let unsure = |_: &OcrImage| Some((3, ORIENTATION_SURE / 2.0));
+        assert_eq!(choose_orientation(&page, Some(&reads_alike), Some(&unsure)).unwrap(), 0, "unsure: as before");
+        // Sure of upright keeps a page the profile would turn as it stands.
+        let turned = rotate_quarter_turns(&page, 1);
+        let upright = |_: &OcrImage| Some((0, ORIENTATION_SURE + 1.0));
+        assert_ne!(choose_orientation(&turned, None, None).unwrap(), 0, "the profile alone turns it");
+        assert_eq!(choose_orientation(&turned, None, Some(&upright)).unwrap(), 0);
+    }
+
+    #[test]
     fn the_judge_is_shown_a_small_page() {
         let page = grid(2400, 3000);
         let largest = Cell::new(0u32);
@@ -1247,7 +1308,7 @@ mod orientation_tests {
             largest.set(largest.get().max(image.width.max(image.height)));
             Some(0)
         };
-        choose_orientation(&page, Some(&measuring)).unwrap();
+        choose_orientation(&page, Some(&measuring), None).unwrap();
         assert_eq!(largest.get(), JUDGE_SIDE);
         assert_eq!(judge_image(&grid(400, 300)).unwrap().width, 400, "a small page is shown as it is");
     }

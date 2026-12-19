@@ -520,6 +520,26 @@ impl Recognizer for TesseractCli {
         langs.clone()
     }
 
+    /// Tesseract's orientation and script detection (`--psm 0`): the `Rotate:` it reports is
+    /// the clockwise turn that sets the page upright. Needs the `osd` data; without it, or when
+    /// Tesseract finds too little text to tell, there is no reading.
+    fn orientation(&self, image: &OcrImage) -> Option<(u32, f32)> {
+        if !self.languages().iter().any(|(code, _)| code == "osd") {
+            return None;
+        }
+        let png = encode_png(image).ok()?;
+        let dir = TempDir::create().ok()?;
+        let png_path = dir.path.join("page.png");
+        {
+            let mut f = std::fs::File::create(&png_path).ok()?;
+            set_private(&mut f);
+            f.write_all(&png).ok()?;
+        }
+        // Fixed argv, no shell: tesseract <png> stdout --psm 0.
+        let (out, _) = self.run_capture(&[&png_path.to_string_lossy(), "stdout", "--psm", "0"], self.timeout, self.max_output).ok()?;
+        parse_osd(&out)
+    }
+
     /// Write the page as a PNG and read it back as TSV.
     fn recognize(&self, image: &OcrImage, options: &RecognizeOptions) -> Result<Vec<Line>, OcrError> {
         let lang = language_arg(&options.language)?;
@@ -559,6 +579,15 @@ impl Recognizer for TesseractCli {
         }
         Ok(lines)
     }
+}
+
+/// The clockwise quarter turns and confidence in Tesseract's `--psm 0` report (`Rotate: 270`,
+/// `Orientation confidence: 13.07`); `None` unless both are there and make sense.
+fn parse_osd(report: &str) -> Option<(u32, f32)> {
+    let field = |name: &str| report.lines().find_map(|l| l.trim().strip_prefix(name).map(str::trim));
+    let degrees: u32 = field("Rotate:")?.parse().ok()?;
+    let confidence: f32 = field("Orientation confidence:")?.parse().ok()?;
+    (degrees.is_multiple_of(90) && confidence.is_finite()).then_some(((degrees / 90) % 4, confidence))
 }
 
 /// Encode an RGBA raster as PNG (the interchange format Tesseract reads best).
@@ -791,6 +820,15 @@ mod tests {
         assert!(missing_packs("eng+fra", &installed(&["en", "fr"])).is_empty());
         assert!(missing_packs("chi_sim+eng", &installed(&["zh", "eng"])).is_empty(), "the two forms mix");
         assert_eq!(missing_packs("eng+deu", &installed(&["en", "osd", "klingon"])), ["deu"]);
+    }
+
+    #[test]
+    fn the_orientation_report_gives_clockwise_turns_and_confidence() {
+        let report =
+            "Page number: 0\nOrientation in degrees: 90\nRotate: 270\nOrientation confidence: 13.07\nScript: Latin\nScript confidence: 2.67\n";
+        assert_eq!(parse_osd(report), Some((3, 13.07)));
+        assert_eq!(parse_osd("Rotate: 45\nOrientation confidence: 3\n"), None, "not a quarter turn");
+        assert_eq!(parse_osd("Too few characters. Skipping this page\n"), None);
     }
 
     #[test]

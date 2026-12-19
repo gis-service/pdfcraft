@@ -898,7 +898,11 @@ impl OcrSteps {
             .as_ref()
             .filter(|_| settings.auto_rotate)
             .map(|engine| move |turned: &OcrImage| engine.recognize(turned, &options).ok().map(|lines| pdfcraft_ocr::readable_words(&lines)));
-        let pre = pdfcraft_ocr::preprocess::preprocess_with_judge(
+        // The engine's own orientation reading, where it has one (Tesseract's), is asked first:
+        // word counts can't tell a sideways page from an upright one when the engine reads
+        // sideways lines too.
+        let oracle = self.judge.as_ref().filter(|_| settings.auto_rotate).map(|engine| move |page: &OcrImage| engine.orientation(page));
+        let pre = pdfcraft_ocr::preprocess::preprocess_with_judges(
             image,
             scale * 72.0 / self.job.sheet_fit(page),
             &pdfcraft_ocr::preprocess::PreprocessOptions {
@@ -908,6 +912,7 @@ impl OcrSteps {
                 binarize: settings.binarize,
             },
             judge.as_ref().map(|j| j as &dyn Fn(&OcrImage) -> Option<usize>),
+            oracle.as_ref().map(|o| o as &dyn Fn(&OcrImage) -> Option<(u32, f32)>),
         )
         .map_err(|e| skip(&e.to_string()))?;
         Ok(OcrShot {

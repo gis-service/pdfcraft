@@ -236,6 +236,14 @@ pub trait Recognizer: Send + Sync {
     fn languages(&self) -> Vec<(String, String)>;
     /// Read the words in `image`, in reading order.
     fn recognize(&self, image: &OcrImage, options: &RecognizeOptions) -> Result<Vec<Line>, OcrError>;
+    /// The engine's own reading of which way up `image` is, where it has one: the quarter turns
+    /// (clockwise) that set it upright and how sure the engine is (its own scale, see
+    /// [`preprocess::ORIENTATION_SURE`]). `None` where the engine can't tell or has no such
+    /// reading; orientation is then settled by the ink's profile and word counts alone.
+    fn orientation(&self, image: &OcrImage) -> Option<(u32, f32)> {
+        let _ = image;
+        None
+    }
 }
 
 /// A word placed on a page, in PDF user space: the bottom-left corner of its box, and the
